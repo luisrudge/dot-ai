@@ -1,11 +1,22 @@
+import { mkdir, stat } from "fs/promises";
 import type {
   AIConfig,
   GeminiSettings,
   GeneratedFiles,
   MCPConfig,
   OpenCodeConfig,
+  OpenCodeMCPServer,
   RuleFile,
 } from "./types.ts";
+
+export async function directoryExists(path: string): Promise<boolean> {
+  try {
+    const stats = await stat(path);
+    return stats.isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 export async function readAIConfig(aiDir = ".ai"): Promise<AIConfig> {
   // Read instructions
@@ -16,17 +27,15 @@ export async function readAIConfig(aiDir = ".ai"): Promise<AIConfig> {
     if (await instructionsFile.exists()) {
       instructions = await instructionsFile.text();
     }
-  } catch (error) {
+  } catch {
     console.warn(`Could not read instructions from ${instructionsPath}`);
   }
 
   // Read rules
   const rules: RuleFile[] = [];
-  try {
-    const rulesDir = `${aiDir}/rules`;
-    // Check if directory exists using filesystem
+  const rulesDir = `${aiDir}/rules`;
+  if (await directoryExists(rulesDir)) {
     try {
-      await Bun.$`test -d ${rulesDir}`.quiet();
       const glob = new Bun.Glob("*.md");
       for await (const file of glob.scan({ cwd: rulesDir })) {
         const filePath = `${rulesDir}/${file}`;
@@ -38,29 +47,31 @@ export async function readAIConfig(aiDir = ".ai"): Promise<AIConfig> {
           filename: file,
         });
       }
-    } catch (dirError) {
-      // Directory doesn't exist, skip
+    } catch {
+      console.warn(`Could not read rules from ${aiDir}/rules`);
     }
-  } catch (error) {
-    console.warn(`Could not read rules from ${aiDir}/rules`);
   }
 
-  // Read commands (just list them)
-  const commands: string[] = [];
-  try {
-    const commandsDir = `${aiDir}/commands`;
-    // Check if directory exists using filesystem
+  // Read commands (now with frontmatter support)
+  const commands: RuleFile[] = [];
+  const commandsDir = `${aiDir}/commands`;
+  if (await directoryExists(commandsDir)) {
     try {
-      await Bun.$`test -d ${commandsDir}`.quiet();
       const glob = new Bun.Glob("*.md");
       for await (const file of glob.scan({ cwd: commandsDir })) {
-        commands.push(file.replace(".md", ""));
+        const filePath = `${commandsDir}/${file}`;
+        const content = await Bun.file(filePath).text();
+        const { frontmatter, content: commandContent } =
+          parseFrontmatter(content);
+        commands.push({
+          frontmatter,
+          content: commandContent,
+          filename: file,
+        });
       }
-    } catch (dirError) {
-      // Directory doesn't exist, skip
+    } catch {
+      console.warn(`Could not read commands from ${aiDir}/commands`);
     }
-  } catch (error) {
-    console.warn(`Could not read commands from ${aiDir}/commands`);
   }
 
   // Read MCP config
@@ -71,7 +82,7 @@ export async function readAIConfig(aiDir = ".ai"): Promise<AIConfig> {
     if (await mcpFile.exists()) {
       mcp = await mcpFile.json();
     }
-  } catch (error) {
+  } catch {
     console.warn(`Could not read MCP config from ${aiDir}/mcp.json`);
   }
 
@@ -84,7 +95,7 @@ export async function readAIConfig(aiDir = ".ai"): Promise<AIConfig> {
 }
 
 export function parseFrontmatter(content: string): {
-  frontmatter: Record<string, any>;
+  frontmatter: Record<string, unknown>;
   content: string;
 } {
   // Handle both empty and non-empty frontmatter
@@ -93,27 +104,27 @@ export function parseFrontmatter(content: string): {
   // Special case for empty frontmatter (--- immediately followed by ---)
   const emptyFrontmatterRegex = /^---\n---\n([\s\S]*)$/;
 
-  let match = content.match(frontmatterRegex);
+  const match = content.match(frontmatterRegex);
   let frontmatterYaml = "";
   let bodyContent = "";
 
   if (!match) {
     // Try the empty frontmatter case
     const emptyMatch = content.match(emptyFrontmatterRegex);
-    if (emptyMatch) {
+    if (emptyMatch?.[1]) {
       frontmatterYaml = "";
-      bodyContent = emptyMatch[1]!;
+      bodyContent = emptyMatch[1];
     } else {
       return { frontmatter: {}, content };
     }
   } else {
-    // TypeScript knows match is not null here, but destructuring still needs assertion
-    frontmatterYaml = match[1]!;
-    bodyContent = match[2]!;
+    // TypeScript knows match is not null here
+    frontmatterYaml = match[1] || "";
+    bodyContent = match[2] || "";
   }
 
   // Simple YAML parser for basic key-value pairs
-  const frontmatter: Record<string, any> = {};
+  const frontmatter: Record<string, unknown> = {};
 
   // Handle empty frontmatter case (just whitespace)
   if (!frontmatterYaml.trim()) {
@@ -166,11 +177,11 @@ export function generateInstructions(config: AIConfig): string {
     }
   }
 
-  // Add commands list
+  // Add commands list (just filenames without extension)
   if (config.commands.length > 0) {
     result += "\n## Available Commands\n\n";
     for (const command of config.commands) {
-      result += `- ${command}\n`;
+      result += `- ${command.filename.replace(".md", "")}\n`;
     }
   }
 
@@ -178,13 +189,7 @@ export function generateInstructions(config: AIConfig): string {
 }
 
 export async function ensureDirectoryExists(path: string): Promise<void> {
-  try {
-    // Check if directory exists
-    await Bun.$`test -d ${path}`.quiet();
-  } catch (error) {
-    // Directory doesn't exist, create it
-    await Bun.$`mkdir -p ${path}`.quiet();
-  }
+  await mkdir(path, { recursive: true });
 }
 
 export async function updateProviderSettings(
@@ -192,14 +197,14 @@ export async function updateProviderSettings(
   mcpConfig: MCPConfig,
   updateKey: string,
 ): Promise<void> {
-  let existingConfig: any = {};
+  let existingConfig: Record<string, unknown> = {};
 
   try {
     const file = Bun.file(filePath);
     if (await file.exists()) {
       existingConfig = await file.json();
     }
-  } catch (error) {
+  } catch {
     // File doesn't exist or invalid JSON, start fresh
     existingConfig = {};
   }
@@ -213,13 +218,12 @@ export async function updateProviderSettings(
 export async function generateFiles(config: AIConfig): Promise<GeneratedFiles> {
   const instructionsContent = generateInstructions(config);
 
-  // Generate cursor rules with frontmatter preserved
-  const cursorRules: Record<string, string> = {};
-  for (const rule of config.rules) {
+  // Helper function to create file with frontmatter
+  const createFileWithFrontmatter = (item: RuleFile): string => {
     const frontmatterString =
-      Object.keys(rule.frontmatter).length > 0
+      Object.keys(item.frontmatter).length > 0
         ? "---\n" +
-          Object.entries(rule.frontmatter)
+          Object.entries(item.frontmatter)
             .map(
               ([key, value]) =>
                 `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`,
@@ -227,8 +231,14 @@ export async function generateFiles(config: AIConfig): Promise<GeneratedFiles> {
             .join("\n") +
           "\n---\n"
         : "";
+    return frontmatterString + item.content;
+  };
+
+  // Generate cursor rules with frontmatter preserved
+  const cursorRules: Record<string, string> = {};
+  for (const rule of config.rules) {
     cursorRules[rule.filename.replace(".md", ".mdc")] =
-      frontmatterString + rule.content;
+      createFileWithFrontmatter(rule);
   }
 
   // Generate Gemini settings
@@ -237,7 +247,7 @@ export async function generateFiles(config: AIConfig): Promise<GeneratedFiles> {
   };
 
   // Generate OpenCode config - convert MCP servers to OpenCode format
-  const openCodeMcpServers: Record<string, any> = {};
+  const openCodeMcpServers: Record<string, OpenCodeMCPServer> = {};
 
   for (const [serverName, serverConfig] of Object.entries(
     config.mcp.mcpServers,
@@ -256,24 +266,112 @@ export async function generateFiles(config: AIConfig): Promise<GeneratedFiles> {
     mcp: openCodeMcpServers,
   };
 
+  // Generate Copilot CLI agents from rules
+  const copilotAgents: Record<string, string> = {};
+  for (const rule of config.rules) {
+    copilotAgents[rule.filename] = createFileWithFrontmatter(rule);
+  }
+
+  // Generate Kiro files
+  const kiroSpecs: Record<string, string> = {};
+  const kiroHooks: Record<string, string> = {};
+  const kiroSteering: Record<string, string> = {};
+
+  // Only add rules to kiroSteering if their type is in the whitelist or if type is missing
+  const steeringTypes = ["steering", "workflow"]; // Add other valid steering types as needed
+  for (const rule of config.rules) {
+    const type = rule.frontmatter.type as string | undefined;
+    if (type === "spec") {
+      kiroSpecs[rule.filename] = createFileWithFrontmatter(rule);
+    } else if (!type || steeringTypes.includes(type)) {
+      kiroSteering[rule.filename] = createFileWithFrontmatter(rule);
+    }
+  }
+
+  for (const command of config.commands) {
+    const type = command.frontmatter.type as string | undefined;
+    if (type === "hook") {
+      kiroHooks[command.filename] = createFileWithFrontmatter(command);
+    }
+  }
+
+  // Generate VS Code Copilot files
+  const vscodeCopilotPrompts: Record<string, string> = {};
+  const vscodeCopilotAgents: Record<string, string> = {};
+
+  for (const command of config.commands) {
+    const type = command.frontmatter.type as string | undefined;
+    if (type === "prompt") {
+      vscodeCopilotPrompts[command.filename] =
+        createFileWithFrontmatter(command);
+    } else if (type === "agent") {
+      vscodeCopilotAgents[command.filename] =
+        createFileWithFrontmatter(command);
+    }
+  }
+
+  // Generate Antigravity files
+  const antigravityRules: Record<string, string> = {};
+  const antigravityWorkflows: Record<string, string> = {};
+
+  for (const rule of config.rules) {
+    antigravityRules[rule.filename] = createFileWithFrontmatter(rule);
+  }
+
+  for (const command of config.commands) {
+    antigravityWorkflows[command.filename] = createFileWithFrontmatter(command);
+  }
+
+  // Generate Dropstone workflows
+  const dropstoneWorkflows: Record<string, string> = {};
+  for (const command of config.commands) {
+    const autonomous = command.frontmatter.autonomous;
+    if (autonomous === true) {
+      dropstoneWorkflows[command.filename] = createFileWithFrontmatter(command);
+    }
+  }
+
   return {
     "CLAUDE.md": instructionsContent,
     "GEMINI.md": instructionsContent,
     "AGENTS.md": instructionsContent,
+    "WINDSURF.md": instructionsContent,
+    "QODER.md": instructionsContent,
+    "TRAE.md": instructionsContent,
+    "JULES.md": instructionsContent,
+    "QWEN.md": instructionsContent,
     ".mcp.json": JSON.stringify(config.mcp, null, 2),
     ".cursor/rules": cursorRules,
     ".gemini/settings.json": JSON.stringify(geminiSettings, null, 2),
     "opencode.json": JSON.stringify(openCodeConfig, null, 2),
+    ".copilot/agents": copilotAgents,
+    ".kiro/specs": kiroSpecs,
+    ".kiro/hooks": kiroHooks,
+    ".kiro/steering": kiroSteering,
+    ".kiro/mcp.json": JSON.stringify(config.mcp, null, 2),
+    ".github/copilot-instructions.md": instructionsContent,
+    ".github/copilot-prompts": vscodeCopilotPrompts,
+    ".github/agents": vscodeCopilotAgents,
+    ".agent/rules": antigravityRules,
+    ".agent/workflows": antigravityWorkflows,
+    ".dropstone/workflows": dropstoneWorkflows,
   };
 }
 
 export async function writeGeneratedFiles(
   files: GeneratedFiles,
 ): Promise<void> {
-  // Write CLAUDE.md, GEMINI.md, and AGENTS.md
+  // Write instruction files (existing providers)
   await Bun.write("CLAUDE.md", files["CLAUDE.md"]);
   await Bun.write("GEMINI.md", files["GEMINI.md"]);
   await Bun.write("AGENTS.md", files["AGENTS.md"]);
+
+  // Write new provider instruction files
+  await Bun.write("WINDSURF.md", files["WINDSURF.md"]);
+  await Bun.write("QODER.md", files["QODER.md"]);
+  await Bun.write("TRAE.md", files["TRAE.md"]);
+  await Bun.write("JULES.md", files["JULES.md"]);
+  await Bun.write("QWEN.md", files["QWEN.md"]);
 
   // Write .mcp.json
   await Bun.write(".mcp.json", files[".mcp.json"]);
@@ -290,6 +388,68 @@ export async function writeGeneratedFiles(
 
   // Write OpenCode config
   await Bun.write("opencode.json", files["opencode.json"]);
+
+  // Write Copilot CLI agents
+  await ensureDirectoryExists(".copilot/agents");
+  for (const [filename, content] of Object.entries(files[".copilot/agents"])) {
+    await Bun.write(`.copilot/agents/${filename}`, content);
+  }
+
+  // Write Kiro files
+  await ensureDirectoryExists(".kiro/specs");
+  for (const [filename, content] of Object.entries(files[".kiro/specs"])) {
+    await Bun.write(`.kiro/specs/${filename}`, content);
+  }
+
+  await ensureDirectoryExists(".kiro/hooks");
+  for (const [filename, content] of Object.entries(files[".kiro/hooks"])) {
+    await Bun.write(`.kiro/hooks/${filename}`, content);
+  }
+
+  await ensureDirectoryExists(".kiro/steering");
+  for (const [filename, content] of Object.entries(files[".kiro/steering"])) {
+    await Bun.write(`.kiro/steering/${filename}`, content);
+  }
+
+  await Bun.write(".kiro/mcp.json", files[".kiro/mcp.json"]);
+
+  // Write VS Code Copilot files
+  await ensureDirectoryExists(".github");
+  await Bun.write(
+    ".github/copilot-instructions.md",
+    files[".github/copilot-instructions.md"],
+  );
+
+  await ensureDirectoryExists(".github/copilot-prompts");
+  for (const [filename, content] of Object.entries(
+    files[".github/copilot-prompts"],
+  )) {
+    await Bun.write(`.github/copilot-prompts/${filename}`, content);
+  }
+
+  await ensureDirectoryExists(".github/agents");
+  for (const [filename, content] of Object.entries(files[".github/agents"])) {
+    await Bun.write(`.github/agents/${filename}`, content);
+  }
+
+  // Write Antigravity files
+  await ensureDirectoryExists(".agent/rules");
+  for (const [filename, content] of Object.entries(files[".agent/rules"])) {
+    await Bun.write(`.agent/rules/${filename}`, content);
+  }
+
+  await ensureDirectoryExists(".agent/workflows");
+  for (const [filename, content] of Object.entries(files[".agent/workflows"])) {
+    await Bun.write(`.agent/workflows/${filename}`, content);
+  }
+
+  // Write Dropstone workflows
+  await ensureDirectoryExists(".dropstone/workflows");
+  for (const [filename, content] of Object.entries(
+    files[".dropstone/workflows"],
+  )) {
+    await Bun.write(`.dropstone/workflows/${filename}`, content);
+  }
 }
 
 export async function runGeneration() {
@@ -297,9 +457,8 @@ export async function runGeneration() {
 
   // Check if .ai directory exists
   const aiDir = ".ai";
-  try {
-    await Bun.$`test -d ${aiDir}`.quiet();
-  } catch (error) {
+  const hasAiDir = await directoryExists(aiDir);
+  if (!hasAiDir) {
     throw new Error(".ai directory not found in current directory");
   }
 
@@ -313,11 +472,30 @@ export async function runGeneration() {
   await writeGeneratedFiles(files);
 
   console.log("✅ Successfully generated configuration files:");
-  console.log("  - CLAUDE.md");
-  console.log("  - GEMINI.md");
-  console.log("  - AGENTS.md");
-  console.log("  - .mcp.json");
-  console.log("  - .cursor/rules/*.mdc");
-  console.log("  - .gemini/settings.json");
-  console.log("  - opencode.json");
+  console.log("  📄 Instruction files:");
+  console.log("    - CLAUDE.md");
+  console.log("    - GEMINI.md");
+  console.log("    - AGENTS.md");
+  console.log("    - WINDSURF.md");
+  console.log("    - QODER.md");
+  console.log("    - TRAE.md");
+  console.log("    - JULES.md");
+  console.log("    - QWEN.md");
+  console.log("  🔌 MCP Configuration:");
+  console.log("    - .mcp.json");
+  console.log("    - .kiro/mcp.json");
+  console.log("  📁 Provider-specific directories:");
+  console.log("    - .cursor/rules/*.mdc");
+  console.log("    - .gemini/settings.json");
+  console.log("    - .copilot/agents/*.md");
+  console.log("    - .kiro/specs/*.md");
+  console.log("    - .kiro/hooks/*.md");
+  console.log("    - .kiro/steering/*.md");
+  console.log("    - .github/copilot-instructions.md");
+  console.log("    - .github/copilot-prompts/*.md");
+  console.log("    - .github/agents/*.md");
+  console.log("    - .agent/rules/*.md");
+  console.log("    - .agent/workflows/*.md");
+  console.log("    - .dropstone/workflows/*.md");
+  console.log("    - opencode.json");
 }

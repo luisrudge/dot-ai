@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync } from "fs";
+import { stat } from "fs/promises";
 import { join } from "path";
 import {
   generateFiles,
@@ -119,12 +120,18 @@ Rules for handling forms.`,
 
     // Verify commands
     expect(config.commands).toHaveLength(2);
-    expect(config.commands).toContain("deploy");
-    expect(config.commands).toContain("test");
+    const deployCommand = config.commands.find(
+      (c) => c.filename === "deploy.md",
+    );
+    expect(deployCommand).toBeDefined();
+    expect(deployCommand?.content).toContain("Deploy command documentation");
+    const testCommand = config.commands.find((c) => c.filename === "test.md");
+    expect(testCommand).toBeDefined();
+    expect(testCommand?.content).toContain("Test command documentation");
 
     // Verify MCP config
     expect(config.mcp.mcpServers.jira).toBeDefined();
-    expect(config.mcp.mcpServers.jira!.command).toBe("bun");
+    expect(config.mcp.mcpServers.jira?.command).toBe("bun");
   });
 
   test("should handle missing files gracefully", async () => {
@@ -227,18 +234,10 @@ Test rule content`,
     await writeGeneratedFiles(files);
 
     // Verify directories were created
-    try {
-      await Bun.$`test -d .cursor`.quiet();
-      expect(true).toBe(true); // Directory exists
-    } catch {
-      expect(false).toBe(true); // Directory does not exist
-    }
+    const cursorStats = await stat(".cursor").catch(() => null);
+    expect(cursorStats?.isDirectory()).toBe(true);
 
-    try {
-      await Bun.$`test -d .gemini`.quiet();
-      expect(true).toBe(true); // Directory exists
-    } catch {
-      expect(false).toBe(true); // Directory does not exist
-    }
+    const geminiStats = await stat(".gemini").catch(() => null);
+    expect(geminiStats?.isDirectory()).toBe(true);
   });
 });
